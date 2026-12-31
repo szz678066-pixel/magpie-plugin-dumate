@@ -44,7 +44,7 @@ const INTERNAL_PATTERNS = [
 ];
 
 const STATIC_MODELS = {
-  "model-text": { name: "DuMate 默认模型 (model-text)", limit: { context: 1000000, output: 384000 } },
+  "model-text": { name: "搭子通用文本", limit: { context: 1000000, output: 384000 } },
   "deepseek-v4-pro": { name: "DeepSeek V4 Pro", limit: { context: 1000000, output: 384000 } },
   "deepseek-v41-flash": { name: "DeepSeek V4.1 Flash", limit: { context: 1000000, output: 384000 } },
   "kimi-k3": { name: "Kimi K3", limit: { context: 1048576, output: 131072 } },
@@ -52,6 +52,39 @@ const STATIC_MODELS = {
   "glm-53": { name: "GLM-5.3", limit: { context: 1000000, output: 128000 } },
   "glm-53-flash": { name: "GLM-5.3 Flash", limit: { context: 1000000, output: 128000 } },
   "qwen3.8-max": { name: "Qwen3.8 Max", limit: { context: 983000, output: 128000 } },
+};
+
+// 内部/网关模型 ID 到友好展示名的固定映射（仅改展示 name，绝不增删模型 key）
+const FRIENDLY_MODEL_NAMES = {
+  "model-text": "搭子通用文本",
+  "model-mm": "搭子多模态",
+  "model-mm-fallback": "搭子多模态（备用）",
+  "model-compression": "上下文压缩调度",
+  "model-agent-perm": "智能体权限判定",
+  "model-agent-search-plan": "智能搜索规划",
+  "dm-auto-model/text.L0": "搭子智能文本 L0",
+  "dm-auto-model/text.L1": "搭子智能文本 L1",
+  "dm-auto-model/text.L2": "搭子智能文本 L2",
+  "dm-auto-model/mm.L0": "搭子多模态 L0",
+  "dm-auto-model/mm.L1": "搭子多模态 L1",
+  "dm-auto-model/mm.L2": "搭子多模态 L2",
+  "glm-5": "GLM-5",
+  "glm-53": "GLM-5.3",
+  "glm-53-flash": "GLM-5.3 Flash",
+  "qwen4-max": "Qwen4 Max",
+  "qwen3.8-max": "Qwen3.8 Max",
+  "qwen38-flash": "Qwen3.8 Flash",
+  "qwen3.5-27b": "Qwen3.5 27B",
+  "qwen3.5-35b-a3b": "Qwen3.5 35B-A3B",
+  "qwen3.5-397b-a17b": "Qwen3.5 397B-A17B",
+  "qwen2.5-vl-32b-instruct": "Qwen2.5 VL 32B",
+  "kimi-k31": "Kimi K3.1",
+  "kimi-k3": "Kimi K3",
+  "deepseek-v4-pro": "DeepSeek V4 Pro",
+  "deepseek-v41-flash": "DeepSeek V4.1 Flash",
+  "doubao-seed-2-0-pro": "豆包 Seed 2.0 Pro",
+  "doubao-seed-2-1-lite": "豆包 Seed 2.1 Lite",
+  "ernie-v55-flash-preview": "文心 ERNIE 5.5 Flash",
 };
 
 // 数据与状态目录：默认 D:/MagpieData/dumate，可用 DUMATE_DATA_DIR 覆盖供沙箱测试
@@ -642,6 +675,79 @@ function isInternalModel(id) {
   return INTERNAL_PATTERNS.some((re) => re.test(String(id)));
 }
 
+const MODEL_BRAND_WORDS = {
+  glm: "GLM", ernie: "ERNIE", ocr: "OCR", vl: "VL", api: "API", ai: "AI",
+  qwen: "Qwen", deepseek: "DeepSeek", kimi: "Kimi", doubao: "豆包", seed: "Seed",
+  max: "Max", pro: "Pro", plus: "Plus", flash: "Flash", lite: "Lite", turbo: "Turbo",
+  instruct: "Instruct", preview: "Preview", thinking: "Thinking", chat: "Chat", coder: "Coder",
+};
+
+function beautifyHyphenName(key) {
+  const parts = String(key).split(/[-_]+/).filter(Boolean);
+  const words = [];
+  for (const part of parts) {
+    if (/^\d+$/.test(part) && words.length && /^\d+(\.\d+)*$/.test(words[words.length - 1])) {
+      words[words.length - 1] += `.${part}`;
+      continue;
+    }
+    const lower = part.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(MODEL_BRAND_WORDS, lower)) {
+      words.push(MODEL_BRAND_WORDS[lower]);
+      continue;
+    }
+    const m = /^([a-zA-Z]+)(\d[\d.]*)$/.exec(part);
+    if (m) {
+      const b = m[1].toLowerCase();
+      const brand = Object.prototype.hasOwnProperty.call(MODEL_BRAND_WORDS, b)
+        ? MODEL_BRAND_WORDS[b]
+        : m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
+      words.push(m[1].length === 1 ? `${brand}${m[2]}` : `${brand}-${m[2]}`);
+      continue;
+    }
+    if (/^[\d.a-zA-Z]+$/.test(part) && /\d/.test(part)) {
+      words.push(part.toUpperCase());
+    } else if (/[\u4e00-\u9fa5]/.test(part)) {
+      words.push(part);
+    } else {
+      words.push(part.charAt(0).toUpperCase() + part.slice(1).toLowerCase());
+    }
+  }
+  return words.join(" ");
+}
+
+/** 模型 ID -> 展示名称（只改 name，不改 key / limit / capabilities）。 */
+function friendlyModelName(id, upstreamRow) {
+  const key = String(id || "");
+  if (Object.prototype.hasOwnProperty.call(FRIENDLY_MODEL_NAMES, key)) {
+    return FRIENDLY_MODEL_NAMES[key];
+  }
+  const dn = upstreamRow && typeof upstreamRow.display_name === "string" ? upstreamRow.display_name.trim() : "";
+  if (dn && dn !== key && !dn.includes("dm-auto-model") && !/\(model-/.test(dn)) {
+    return dn;
+  }
+  if (key.startsWith("dm-auto-model/")) {
+    const tail = key.slice("dm-auto-model/".length).replace(/[./_-]+/g, " ").trim();
+    return `搭子智能调度 ${tail}`.trim();
+  }
+  if (key.startsWith("model-")) {
+    const suffix = key.slice("model-".length).replace(/-/g, "").trim();
+    return suffix ? `搭子 · ${suffix}` : "搭子模型";
+  }
+  const pretty = beautifyHyphenName(key);
+  return pretty || "搭子模型";
+}
+
+function applyFriendlyModelNames(modelsObj, rowById) {
+  if (!modelsObj || typeof modelsObj !== "object") return modelsObj;
+  for (const k of Object.keys(modelsObj)) {
+    const row = rowById && typeof rowById.get === "function" ? rowById.get(k) : undefined;
+    const e = modelsObj[k];
+    if (e && typeof e === "object") modelsObj[k] = { ...e, name: friendlyModelName(k, row) };
+    else modelsObj[k] = { name: friendlyModelName(k, row) };
+  }
+  return modelsObj;
+}
+
 function toModelEntry(row, prev) {
   const id = String(row.id);
   const vision = Array.isArray(row.modalities?.input)
@@ -654,7 +760,7 @@ function toModelEntry(row, prev) {
   return {
     ...(prev || {}),
     id,
-    name: String(row.display_name || row.name || id),
+    name: friendlyModelName(id, row),
     limit: { context, output },
     reasoning: switchable || prev?.reasoning === true,
     capabilities: {
@@ -774,18 +880,22 @@ export async function DuMatePlugin(_input, _options) {
         if (!Object.keys(out).length) Object.assign(out, STATIC_MODELS);
         try {
           const tk = await gatewayTokenForAuth(auth || {}, {});
-          if (!tk.ok || !tk.token) return out;
+          if (!tk.ok || !tk.token) return applyFriendlyModelNames(out);
           const r = await fetchGatewayModels(tk.token, signal);
           const rows = Array.isArray(r.json?.data) ? r.json.data : null;
-          if (r.status !== 200 || !rows || !rows.length) return out;
+          if (r.status !== 200 || !rows || !rows.length) return applyFriendlyModelNames(out);
           const next = {};
+          const rowById = new Map();
           for (const row of rows) {
             if (!row || typeof row.id !== "string" || !row.id || isInternalModel(row.id)) continue;
-            next[row.id] = toModelEntry(row, out[row.id]);
+            const entry = toModelEntry(row, out[row.id]);
+            entry.name = friendlyModelName(row.id, row);
+            next[row.id] = entry;
+            rowById.set(row.id, row);
           }
-          return Object.keys(next).length ? next : out;
+          return applyFriendlyModelNames(Object.keys(next).length ? next : out, rowById);
         } catch {
-          return out;
+          return applyFriendlyModelNames(out);
         }
       },
     },
@@ -1157,29 +1267,26 @@ export async function DuMatePlugin(_input, _options) {
           };
         }
         const windows = [];
-        windows.push({ name: "积分余额", balance: quota.remaining, unit: "积分" });
-        if (quota.granted > 0) {
-          const pct = Math.min(100, Math.round((quota.used / quota.granted) * 1000) / 10);
-          windows.push({
-            name: "周期积分额度",
-            used: pct,
-            remaining: Math.max(0, Math.round((100 - pct) * 10) / 10),
-            amount: quota.used,
-            limit: quota.granted,
-            aside: true,
-            display: `已用 ${quota.used} / 共 ${quota.granted} 积分，剩余 ${quota.remaining}`,
-            ...(quota.nextExpiryAt ? { runsOutAt: new Date(quota.nextExpiryAt).toISOString() } : {}),
-          });
-        }
+        // 纯文本 aside 行（不带 used/amount/limit/balance 数值字段），宿主 w.Text=true 只渲染 display，不画进度条也不拼百分比。
+        const balanceText = quota.granted > 0
+          ? `剩余 ${quota.remaining} 积分（已用 ${quota.used} / 共 ${quota.granted}）`
+          : `剩余 ${quota.remaining} 积分`;
+        windows.push({ name: "积分余额", aside: true, display: balanceText });
+        let checkinText;
         if (ci.kind === "ok") {
-          windows.push({
-            name: "每日签到",
-            aside: true,
-            display: ci.hasIssued
-              ? `今日已签到 ✓${ci.totalPoints !== undefined ? `（累计 ${ci.totalPoints} 分）` : ""}`
-              : `今日未签（可签 ${ci.remainingGrant ?? 500} 积分）`,
-          });
+          if (ci.hasIssued) {
+            const parts = ["今日已签"];
+            if (ci.streak > 0) parts.push(`连续 ${ci.streak} 天`);
+            if (ci.totalPoints !== undefined) parts.push(`累计 ${ci.totalPoints} 分`);
+            checkinText = parts.join(" · ");
+          } else {
+            const canClaim = ci.remainingGrant ?? ci.totalGrant;
+            checkinText = canClaim !== undefined && canClaim > 0 ? `今日未签 · 可领 ${canClaim} 积分` : "今日未签";
+          }
+        } else {
+          checkinText = ci.kind === "expired" ? "登录态失效，暂无法查询签到状态" : "签到状态暂未获取，稍后刷新查看";
         }
+        windows.push({ name: "每日签到", aside: true, display: checkinText });
         windows.push({
           name: "会员权益",
           aside: true,
@@ -1188,7 +1295,7 @@ export async function DuMatePlugin(_input, _options) {
         return {
           plan: quota.isSubscribed ? "DuMate 订阅会员" : "DuMate 免费版",
           signIn: "kept",
-          balance: `${quota.remaining} 积分${quota.isSubscribed ? " · 会员" : ""}`,
+          balance: `${quota.remaining} 积分`,
           windows,
         };
       },
@@ -1356,6 +1463,8 @@ export const _internal = {
   cookieFromAuth,
   toModelEntry,
   isInternalModel,
+  friendlyModelName,
+  FRIENDLY_MODEL_NAMES,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || defaultCdpCookieReader; },
   setCdpPageEvaluator(fn) { cdpPageEvaluator = fn || defaultCdpEval; },
