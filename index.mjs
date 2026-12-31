@@ -462,9 +462,15 @@ async function queryCheckinInfo(cookie) {
     if (/未登录|登录失效|重新登录/.test(String(msg))) return { kind: "expired", status: r.status, message: String(msg) };
     return { kind: "transient", status: r.status, message: `查询签到状态失败：${msg}` };
   }
-  const days = Array.isArray(res.signInDays) ? res.signInDays.filter((d) => typeof d === "string") : [];
   const today = beijingToday();
-  const toast = String(res.issuedToast || "");
+  const days = Array.isArray(res.signInDays)
+    ? res.signInDays.map((d) => {
+        if (typeof d === "string") return d.trim().slice(0, 10);
+        if (typeof d === "number" && Number.isFinite(d) && d > 1e9) return new Date((d > 1e12 ? d : d * 1000) + 8 * 3600_000).toISOString().slice(0, 10);
+        return "";
+      }).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    : [];
+  const toast = res.issuedToast == null ? "" : String(res.issuedToast);
   const entrance = String(res.entranceText || "");
   const totalMatch = /领\s*(\d+)\s*积分/.exec(entrance);
   const remainMatch = /可再领取\s*(\d+)\s*积分/.exec(toast);
@@ -643,7 +649,7 @@ function openaiError(status, message, signIn) {
 }
 
 export async function DuMatePlugin(_input, _options) {
-  return {
+  const __plugin = {
     async config(cfg) {
       cfg.provider ??= {};
       cfg.provider[PROVIDER_ID] = {
@@ -689,9 +695,8 @@ export async function DuMatePlugin(_input, _options) {
           type: "oauth",
           label: "百度账号网页登录（独立 Chrome，推荐）",
           async authorize(inputs) {
-            const site = String(inputs?.entry || "dumate") === "passport"
-              ? "https://passport.baidu.com/v2/?login"
-              : "https://www.dumate.cn/";
+            // 默认直接打开百度通行证登录页并回跳 DuMate 控制台，不再停在官网首页
+            const site = `https://passport.baidu.com/v2/?login&tpl=mn&u=${encodeURIComponent("https://console.bce.baidu.com/dumate/")}`;
             const win = await chromeLauncher({
               startUrl: site,
               namespace: "dumate",
@@ -1117,7 +1122,43 @@ export async function DuMatePlugin(_input, _options) {
       },
     },
   };
+
+  // 包装原生 checkin：同一账号 Cookie 在进程内单飞互斥（cookie/csrfCache/tokenCache 均按 sha256(cookie) 分键，
+  // 多账号绝不共享可变 cookie 头）；补齐所有分支的 until 与正确的 signIn，异常不向上 throw。
+  const __rawCheckin = __plugin.auth.checkin.bind(__plugin.auth);
+  __plugin.auth.checkin = async (getAuth) => {
+    const now = Date.now();
+    const tomorrowIso = nextBjCheckinIso(now);
+    const auth = (await getAuth().catch(() => null)) || {};
+    const cookie = cookieFromAuth(auth);
+    const runInner = async () => {
+      let r;
+      try {
+        r = await __rawCheckin(async () => auth);
+      } catch (e) {
+        const msg = String(e?.message || e).slice(0, 180);
+        return { outcome: "failed", signIn: "kept", until: tomorrowIso, message: `DuMate 签到异常：${msg}` };
+      }
+      const out = { ...(r && typeof r === "object" ? r : {}) };
+      if (!out.outcome || !["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"].includes(out.outcome)) {
+        out.outcome = "failed";
+      }
+      const t = typeof out.until === "number" ? out.until : Date.parse(out.until || "");
+      if (!Number.isFinite(t) || t <= now) out.until = tomorrowIso;
+      // 仅真 401 判 expired，403/429/5xx 一律 kept
+      if (out.signIn !== "expired") out.signIn = "kept";
+      return out;
+    };
+    if (!cookie) return runInner();
+    const k = sha256Hex(cookie);
+    if (checkinInflight.has(k)) return checkinInflight.get(k);
+    const task = runInner().finally(() => { if (checkinInflight.get(k) === task) checkinInflight.delete(k); });
+    checkinInflight.set(k, task);
+    return task;
+  };
+  return __plugin;
 }
+const checkinInflight = new Map();
 
 // 测试辅助挂载点（普通对象，不会被宿主当作插件工厂执行）
 export const _internal = {
@@ -1134,5 +1175,6 @@ export const _internal = {
   isInternalModel,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || defaultCdpCookieReader; },
-  clearCaches() { tokenInflight.clear(); tokenCache.clear(); csrfCache.clear(); },
+  clearCaches() { tokenInflight.clear(); tokenCache.clear(); csrfCache.clear(); checkinInflight.clear(); },
+  checkinInflight,
 };
