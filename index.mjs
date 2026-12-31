@@ -14,8 +14,12 @@ const CHAT_BASE = "https://dumate-svc.baidu.com";
 const CHAT_PATH = "/gateway/apis/v1/chat/completions";
 const MODELS_PATH = "/gateway/apis/v1/models";
 const TOKEN_PATH = "/api/dumate/app/token/get";
-const WEB_HOSTS = ["https://www.dumate.cn", "https://console.bce.baidu.com"];
+// 官方个人版 token/get 位于 CONSOLE_BASE 下（PERSONAL_TOKEN_PATH），优先走控制台；www.dumate.cn 仅作备用
+const WEB_HOSTS = ["https://console.bce.baidu.com", "https://www.dumate.cn"];
 const CONSOLE_BASE = "https://console.bce.baidu.com";
+const OFFICIAL_LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F";
+const UA_CHROME_VERSION = "150.0.7871.114";
+const UA_ELECTRON_VERSION = "43.1.1";
 const WEB_BASE = "https://www.dumate.cn";
 const QUOTA_PATH = "/api/dumate/points/quota_overview?clientType=desktop&timezone=Asia%2FShanghai&ignoreLoginBonus=true";
 const CHECKIN_INFO_PATH = "/api/dumate/points/loginBonusInfo";
@@ -76,10 +80,38 @@ const csrfCache = new Map(); // key: cookieHash -> { csrf, at }
 let chromeLauncher = (opts) => launchChromeWindow(opts);
 
 /** 解析客户端版本号：环境变量 DUMATE_VERSION 优先，其次默认已验证下限 1.0.103。 */
+let cachedDesktopVersion = null;
+function readDesktopAppVersion() {
+  const envV = String(process.env.DUMATE_VERSION || "").trim();
+  if (/^\d+\.\d+\.\d+/.test(envV)) return envV;
+  if (cachedDesktopVersion) return cachedDesktopVersion;
+  // 只读探测本机已安装的百度搭子桌面端自报版本号（失败回退官方兜底 1.0.103，绝不写桌面端目录）
+  const localApp = process.env.LOCALAPPDATA || "";
+  const dirs = [
+    localApp && path.join(localApp, "DuMate"),
+    localApp && path.join(localApp, "dumate"),
+    localApp && path.join(localApp, "qianfan-desktop"),
+    localApp && path.join(localApp, "Programs", "DuMate"),
+  ].filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, "dumate-install.json"), "utf8"));
+      if (typeof raw?.version === "string" && /^\d+\.\d+\.\d+$/.test(raw.version)) {
+        cachedDesktopVersion = raw.version;
+        return raw.version;
+      }
+    } catch {}
+  }
+  cachedDesktopVersion = "1.0.103";
+  return cachedDesktopVersion;
+}
+
 function clientVersion() {
-  const v = String(process.env.DUMATE_VERSION || "").trim();
-  if (/^\d+(\.\d+){1,3}$/.test(v)) return v;
-  return "1.0.103";
+  return readDesktopAppVersion();
+}
+
+function buildDesktopUserAgent(ver = clientVersion()) {
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/${ver} Chrome/${UA_CHROME_VERSION} Electron/${UA_ELECTRON_VERSION} Safari/537.36`;
 }
 
 /** 计算次日北京时间 00:20 对应的 RFC3339 UTC 字符串（宿主用 time.Parse(time.RFC3339) 解析 until）。 */
@@ -175,7 +207,7 @@ function normalizeCookie(raw, extra = {}) {
       if (eq > 0) map.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
     }
   }
-  const priority = ["BDUSS", "STOKEN", "BAIDUID", "bce-user-info", "sessionid", "PTOKEN"];
+  const priority = ["BDUSS", "STOKEN", "bce-sessionid", "bce-user-info", "BAIDUID", "sessionid", "PTOKEN"];
   const keys = [...priority.filter((k) => map.has(k)), ...[...map.keys()].filter((k) => !priority.includes(k))];
   return keys.map((k) => `${k}=${map.get(k)}`).join("; ");
 }
@@ -197,36 +229,49 @@ function hasBduss(cookie) {
   return /(?:^|;\s*)BDUSS=[^;\s]{10,}/.test(cookie || "");
 }
 
-function webHeaders(cookie, origin) {
+function hasBceSessionId(cookie) {
+  return /(?:^|;\s*)bce-sessionid=[^;\s]{4,}/.test(cookie || "");
+}
+
+/** 桌面端官方 GET 请求头（对齐官方 consoleGet：无 Origin，Referer 为控制台根路径，带 dumate-version 与 X-Dumate-Client-Type）。 */
+function consoleGetHeaders(cookie, origin = CONSOLE_BASE) {
+  const ver = clientVersion();
   return {
-    accept: "application/json, text/plain, */*",
+    accept: "application/json",
     "accept-language": "zh-CN,zh;q=0.9",
-    "x-dumate-client-type": "web",
-    referer: `${origin}/app`,
-    origin,
-    "user-agent": BROWSER_UA,
+    "user-agent": buildDesktopUserAgent(ver),
+    "dumate-version": ver,
+    "x-dumate-client-type": "desktop",
+    referer: `${origin}/`,
     ...(cookie ? { cookie } : {}),
   };
 }
 
-/** 桌面端口径的积分/签到请求头（csrftoken、dumate-version、channel 为服务端校验必需）。 */
-function desktopPointHeaders(cookie, origin = CONSOLE_BASE, csrfOverride) {
+function webHeaders(cookie, origin) {
+  return consoleGetHeaders(cookie, origin);
+}
+
+/** 桌面端口径的积分/签到请求头（csrftoken、dumate-version、X-Dumate-Client-Type 为服务端校验必需）。 */
+function desktopPointHeaders(cookie, origin = CONSOLE_BASE, csrfOverride, method = "GET") {
   const csrf = csrfOverride !== undefined ? csrfOverride : csrfFromCookie(cookie);
   const ver = clientVersion();
+  const isPost = String(method || "GET").toUpperCase() !== "GET";
   const h = {
     accept: "application/json, text/plain, */*",
     "content-type": "application/json",
-    "x-requested-with": "XMLHttpRequest",
-    origin,
     referer: `${origin}/`,
     cookie,
     channel: "dumate-client",
     "x-dumate-client-type": "desktop",
     "x-dumate-channel": "default",
     "dumate-version": ver,
-    "user-agent": `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/${ver} Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36`,
+    "user-agent": buildDesktopUserAgent(ver),
   };
-  if (csrf) h.csrftoken = csrf;
+  if (isPost) {
+    h.origin = origin;
+    h["x-requested-with"] = "XMLHttpRequest";
+    if (csrf) h.csrftoken = csrf;
+  }
   return h;
 }
 
@@ -242,6 +287,7 @@ async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = 2
       headers,
       body: body !== undefined ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
       signal: ctrl.signal,
+      redirect: "manual",
     });
     const text = await res.text();
     let json = null;
@@ -257,11 +303,17 @@ async function httpJson(url, { method = "GET", headers = {}, body, timeoutMs = 2
 
 /** 判断一个响应是否属于“登录失效”（仅 401 或明确未登录/凭证失效码，403/429/5xx 不算）。 */
 function isExplicitAuthFailure(r) {
+  if (!r) return false;
   if (r.status === 401) return true;
-  if (r.status === 400 || r.status === 200) {
-    const code = r.json?.code ?? r.json?.error;
-    const msg = String(r.json?.message || r.json?.error_description || "");
-    if (code === "Unauthorized" || /登录凭证已过期|登录态已失效|请重新登录|not logged in|bduss.*invalid/i.test(msg)) return true;
+  if (r.status >= 300 && r.status < 400) return true; // 跳转登录页（302 等）
+  const code = r.json?.code ?? r.json?.error;
+  const msg = String(r.json?.message || r.json?.error_description || r.text || "");
+  if (code === "Unauthorized" || code === "LoginRequired" || /登录凭证已过期|登录态已失效|登录已经过期|登录已过期|请重新登录|未登录|not logged in|bduss.*invalid|session.*expired/i.test(msg)) {
+    if (r.status === 429 || r.status >= 500) return false;
+    return true;
+  }
+  if (r.status === 200 && (!r.json || typeof r.json !== "object") && /<html|<!doctype|passport\.baidu|login\.bce/i.test(r.text || "")) {
+    return true;
   }
   return false;
 }
@@ -286,7 +338,7 @@ async function ensureCsrfCookie(cookie) {
   try {
     const r = await fetch(`${CONSOLE_BASE}/`, {
       method: "GET",
-      headers: webHeaders(cookie, CONSOLE_BASE),
+      headers: consoleGetHeaders(cookie, CONSOLE_BASE),
       redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
@@ -316,27 +368,35 @@ async function exchangeGatewayToken(cookie, { force = false } = {}) {
     let last = null;
     for (let i = 0; i < WEB_HOSTS.length; i++) {
       const origin = WEB_HOSTS[i];
+      // 若缺 bce-user-info（csrf cookie），先从控制台补齐 Set-Cookie，确保 Cookie 中带上 bce-user-info
+      const { cookie: fullCookie } = await ensureCsrfCookie(cookie);
       const r = await httpJson(`${origin}${TOKEN_PATH}`, {
         method: "GET",
-        headers: { ...webHeaders(cookie, origin), "x-dumate-client-type": "web" },
+        headers: consoleGetHeaders(fullCookie, origin),
         timeoutMs: 20_000,
       });
+      // 429 限流：不继续打备用域触发二次限流，直接返回带 Retry-After 的分类
+      if (r.status === 429) { last = r; break; }
+      // 401 / 明确登录失效：不再用备用域掩盖，直接裁决
+      if (isExplicitAuthFailure(r)) { last = r; break; }
       const token = r.json?.result?.token;
       if (r.status === 200 && typeof token === "string" && token) {
-        const expRaw = r.json?.result?.expired_at;
+        const expRaw = r.json?.result?.expired_at || r.json?.result?.expiredAt;
         const parsed = expRaw ? Date.parse(expRaw) : NaN;
         const expiresAt = Number.isFinite(parsed) ? parsed : Date.now() + FALLBACK_TOKEN_TTL_MS;
         tokenCache.set(cacheKey, { token, expiresAt });
-        return { ok: true, token, expiresAt, cached: false };
+        return { ok: true, token, expiresAt, cached: false, usedOrigin: origin };
       }
       last = r;
-      // 只有网络故障 / 5xx / 200 非 JSON 拦截页才换备用 host；401/403/429 是凭证/策略裁决，直接返回
       const hostDown = r.networkError || r.status >= 500 || (r.status >= 200 && r.status < 300 && r.json === null);
       if (!hostDown) break;
     }
     const status = last?.status || 0;
     const expired = isExplicitAuthFailure(last || { status: 0 });
-    const msg = last?.json?.message || last?.json?.error || last?.error || last?.text?.slice(0, 160) || `HTTP ${status}`;
+    const rawMsg = last?.json?.message || last?.json?.error || last?.error || (expired ? "登录已经过期" : "") || last?.text?.slice(0, 160) || `HTTP ${status || "网络异常"}`;
+    const msg = /登录已经过期|登录已过期/.test(String(rawMsg))
+      ? `${String(rawMsg)}（请在登录窗口回跳控制台拿到 bce-sessionid 后再试，或改用「百度账号网页登录（官方入口）」重新登录）`
+      : String(rawMsg);
     return {
       ok: false,
       status,
@@ -355,7 +415,7 @@ async function exchangeGatewayToken(cookie, { force = false } = {}) {
 /** 拉取 DuMate 账号昵称与用户 ID（非致命，失败返回空字符串）。 */
 async function fetchUserInfo(cookie) {
   for (const origin of [WEB_BASE, CONSOLE_BASE]) {
-    const r = await httpJson(`${origin}${USER_INFO_PATH}`, { headers: webHeaders(cookie, origin) });
+    const r = await httpJson(`${origin}${USER_INFO_PATH}`, { headers: consoleGetHeaders(cookie, origin) });
     if (r.status === 200 && r.json?.success !== false && r.json?.result) {
       const res = r.json.result;
       return {
@@ -427,7 +487,7 @@ async function consoleCall(path, { method = "GET", cookie, body } = {}) {
     const { cookie: fullCookie, csrf } = await ensureCsrfCookie(cookie);
     const r = await httpJson(`${origin}${path}`, {
       method,
-      headers: desktopPointHeaders(fullCookie, origin, csrf),
+      headers: desktopPointHeaders(fullCookie, origin, csrf, method),
       body: method === "GET" ? undefined : (body ?? {}),
       timeoutMs: 20_000,
     });
@@ -455,7 +515,7 @@ async function queryCheckinInfo(cookie) {
     return { kind: "transient", status: r.status, message: `签到状态服务暂不可用（${r.status || "网络超时"}）` };
   }
   const code = r.json?.code;
-  if (Number(code) === 410105) return { kind: "version_gate", status: r.status, message: "服务端返回 410105（客户端版本未达活动门槛）" };
+  if (Number(code) === 410105 || Number(r.json?.error?.code) === 410105 || /410105/.test(String(r.json?.message || r.json?.error || ""))) return { kind: "version_gate", status: r.status, message: "服务端返回 410105（客户端版本未达活动门槛）" };
   const res = r.json?.result;
   if (r.status !== 200 || !res || r.json?.success === false) {
     const msg = r.json?.message || r.json?.error || `HTTP ${r.status}`;
@@ -607,7 +667,8 @@ function toModelEntry(row, prev) {
   };
 }
 
-// CDP 默认 Cookie 读取器：通过浏览器级 WebSocket 调用 Storage.getCookies
+// CDP 默认 Cookie 读取器：通过浏览器级 WebSocket 调用 Network.getAllCookies（含 httpOnly），
+// 若目标内核不支持则回退 Storage.getCookies。绝不读 document.cookie。
 async function defaultCdpCookieReader(port, { timeoutMs = 5000 } = {}) {
   const verRes = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) });
   const ver = await verRes.json();
@@ -615,20 +676,33 @@ async function defaultCdpCookieReader(port, { timeoutMs = 5000 } = {}) {
   if (!wsUrl || typeof globalThis.WebSocket !== "function") throw new Error("CDP WebSocket 不可用");
   return new Promise((resolve, reject) => {
     const ws = new globalThis.WebSocket(wsUrl);
+    let sentFallback = false;
     const timer = setTimeout(() => {
       try { ws.close(); } catch {}
-      reject(new Error("CDP Storage.getCookies 超时"));
+      reject(new Error("CDP 获取 Cookie 超时"));
     }, timeoutMs);
+    const finish = (cookies) => {
+      clearTimeout(timer);
+      try { ws.close(); } catch {}
+      resolve(cookies || []);
+    };
     ws.onopen = () => {
-      try { ws.send(JSON.stringify({ id: 1, method: "Storage.getCookies", params: {} })); } catch (e) { clearTimeout(timer); reject(e); }
+      try { ws.send(JSON.stringify({ id: 1, method: "Network.getAllCookies", params: {} })); } catch (e) { clearTimeout(timer); reject(e); }
     };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
         if (msg.id === 1) {
-          clearTimeout(timer);
-          try { ws.close(); } catch {}
-          resolve(msg.result?.cookies || []);
+          if (!msg.error && Array.isArray(msg.result?.cookies)) {
+            finish(msg.result.cookies);
+          } else if (!sentFallback) {
+            sentFallback = true;
+            ws.send(JSON.stringify({ id: 2, method: "Storage.getCookies", params: {} }));
+          } else {
+            finish([]);
+          }
+        } else if (msg.id === 2) {
+          finish(msg.result?.cookies || []);
         }
       } catch {}
     };
@@ -636,7 +710,39 @@ async function defaultCdpCookieReader(port, { timeoutMs = 5000 } = {}) {
   });
 }
 
+// CDP 在页面上下文执行脚本（用于页面内自带 TLS 指纹 + Cookie 调 /api/dumate/app/token/get）
+async function defaultCdpEval(port, expression, { timeoutMs = 15_000 } = {}) {
+  const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) });
+  const list = await listRes.json();
+  const pages = (Array.isArray(list) ? list : []).filter((t) => t.type === "page" && t.webSocketDebuggerUrl);
+  const page = pages.find((t) => /console\.bce\.baidu\.com/.test(String(t.url || ""))) || pages[0];
+  if (!page) throw new Error("未找到可调试页面 target");
+  return new Promise((resolve, reject) => {
+    const ws = new globalThis.WebSocket(page.webSocketDebuggerUrl);
+    const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("CDP Runtime.evaluate 超时")); }, timeoutMs);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        id: 1,
+        method: "Runtime.evaluate",
+        params: { expression, awaitPromise: true, returnByValue: true },
+      }));
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+        if (msg.id === 1) {
+          clearTimeout(timer);
+          try { ws.close(); } catch {}
+          resolve(msg.result?.result?.value);
+        }
+      } catch {}
+    };
+    ws.onerror = () => { clearTimeout(timer); try { ws.close(); } catch {} reject(new Error("CDP 页面连接失败")); };
+  });
+}
+
 let cdpCookieReader = defaultCdpCookieReader;
+let cdpPageEvaluator = defaultCdpEval;
 
 // 错误响应封装（OpenAI 兼容 JSON 错误体）
 function openaiError(status, message, signIn) {
@@ -690,54 +796,123 @@ export async function DuMatePlugin(_input, _options) {
       refreshLead: 15 * 60_000,
 
       methods: [
-        // 方式 1：独立 Google Chrome 登录百度账号，CDP 轮询 BDUSS/STOKEN
+        // 方式 1：独立 Google Chrome 登录百度账号（官方 login.bce.baidu.com 入口），CDP Network.getAllCookies 轮询 BDUSS + bce-sessionid
         {
           type: "oauth",
-          label: "百度账号网页登录（独立 Chrome，推荐）",
+          label: "百度账号网页登录（官方入口，推荐）",
           async authorize(inputs) {
-            // 默认直接打开百度通行证登录页并回跳 DuMate 控制台，不再停在官网首页
-            const site = `https://passport.baidu.com/v2/?login&tpl=mn&u=${encodeURIComponent("https://console.bce.baidu.com/dumate/")}`;
+            // 默认打开官方 OAuth 入口 login.bce.baidu.com（种下 console.bce.baidu.com 的 bce-sessionid），
+            // 绝不默认走 passport.baidu.com（passport 只给 .baidu.com 的 BDUSS，不给控制台会话 Cookie）
+            const entry = inputs?.entry === "passport" ? "passport" : inputs?.entry === "dumate" ? "dumate" : "bce";
+            const site = entry === "passport"
+              ? `https://passport.baidu.com/v2/?login&tpl=mn&u=${encodeURIComponent("https://console.bce.baidu.com/")}`
+              : entry === "dumate"
+                ? `https://www.dumate.cn/app?redirect=${encodeURIComponent("https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F")}`
+                : OFFICIAL_LOGIN_URL;
             const win = await chromeLauncher({
               startUrl: site,
               namespace: "dumate",
               rootDir: dataDir(),
             });
-            let finished = false;
-            // 后台立即开始轮询 Cookie；callback 内 await 同一 Promise 并在 finally 关窗
+            const sleepFn = (ms) => sleep(ms).catch(() => {});
+            const collectCookies = async () => {
+              let cookies = [];
+              try { cookies = await cdpCookieReader(win.port, { timeoutMs: 5000 }); } catch {}
+              // 优先保留 console.bce.baidu.com 域的 bce-sessionid / bce-user-info（控制台会话专用）
+              const map = new Map();
+              const consoleMap = new Map();
+              for (const c of cookies) {
+                const d = String(c.domain || "");
+                if (d.includes("baidu.com") || d.includes("dumate.cn")) {
+                  const name = String(c.name || "");
+                  const val = String(c.value || "");
+                  map.set(name, val);
+                  if (d === "console.bce.baidu.com" || d === ".console.bce.baidu.com" || d.endsWith(".bce.baidu.com")) {
+                    if (val) consoleMap.set(name, val);
+                  }
+                }
+              }
+              for (const [k, v] of consoleMap) map.set(k, v);
+              return normalizeCookie([...map.entries()].map(([k, v]) => `${k}=${v}`).join("; "));
+            };
+            const getPageUrl = async () => {
+              try {
+                const r = await fetch(`http://127.0.0.1:${win.port}/json/list`, { signal: AbortSignal.timeout(2500) });
+                const list = await r.json();
+                const pages = (Array.isArray(list) ? list : []).filter((t) => t.type === "page");
+                return pages.map((p) => String(p.url || "")).join(" ");
+              } catch { return ""; }
+            };
+            const tryBrowserTokenGet = async (cookieHint) => {
+              if (process.env.DUMATE_DISABLE_INPAGE_TOKEN === "1") return null;
+              const ver = clientVersion();
+              const expr = `(async () => {
+                try {
+                  const r = await fetch('/api/dumate/app/token/get', {
+                    method: 'GET',
+                    credentials: 'include',
+                    headers: { accept: 'application/json', 'X-Dumate-Client-Type': 'desktop', 'dumate-version': ${JSON.stringify(ver)} }
+                  });
+                  const text = await r.text();
+                  let j = null; try { j = JSON.parse(text); } catch {}
+                  return { status: r.status, token: j?.result?.token || '', expired_at: j?.result?.expired_at || '', text: text.slice(0, 300) };
+                } catch (e) { return { error: String(e && e.message || e) }; }
+              })()`;
+              try {
+                const r = await cdpPageEvaluator(win.port, expr, { timeoutMs: 15_000 });
+                if (r && r.status === 200 && typeof r.token === "string" && r.token) {
+                  const exp = r.expired_at ? Date.parse(r.expired_at) : NaN;
+                  const expiresAt = Number.isFinite(exp) ? exp : Date.now() + FALLBACK_TOKEN_TTL_MS;
+                  return { ok: true, token: r.token, expiresAt, fromBrowser: true };
+                }
+              } catch {}
+              return null;
+            };
+
             const cookiePromise = (async () => {
               const deadline = Date.now() + 5 * 60_000;
               try {
+                let navigatedToConsoleOnce = false;
                 while (Date.now() < deadline) {
                   if (win.child && win.child.exitCode !== null) throw new Error("Google Chrome 登录窗口已被手动关闭");
-                  let cookies = [];
-                  try { cookies = await cdpCookieReader(win.port, { timeoutMs: 5000 }); } catch {}
-                  const map = new Map();
-                  for (const c of cookies) {
-                    const d = String(c.domain || "");
-                    if (d.includes("baidu.com") || d.includes("dumate.cn")) map.set(c.name, String(c.value || ""));
-                  }
-                  const bduss = map.get("BDUSS") || "";
-                  if (bduss.length >= 20) {
-                    // 给 .dumate.cn / BCE console 的 bce-user-info 等 Cookie 一点落盘时间
-                    if (!map.has("bce-user-info")) {
-                      await sleep(2000).catch(() => {});
-                      try {
-                        const again = await cdpCookieReader(win.port, { timeoutMs: 5000 });
-                        for (const c of again) {
-                          const d = String(c.domain || "");
-                          if (d.includes("baidu.com") || d.includes("dumate.cn")) map.set(c.name, String(c.value || ""));
-                        }
-                      } catch {}
+                  let cookieStr = await collectCookies();
+                  const bduss = (/(?:^|;\s*)BDUSS=([^;]+)/.exec(cookieStr) || [])[1] || "";
+                  const pageUrls = await getPageUrl();
+                  const onConsole = /https:\/\/console\.bce\.baidu\.com\//.test(pageUrls);
+                  const hasSession = hasBceSessionId(cookieStr);
+                  // 绝不能一见 BDUSS 就关窗！passport 中途先发 BDUSS，必须等 bce-sessionid 或回跳 console
+                  const readyToExchange = bduss.length >= 20 && (hasSession || onConsole);
+                  if (readyToExchange) {
+                    // 给 .baidu.com / console 的 bce-user-info 等 Cookie 一点落盘时间
+                    if (!csrfFromCookie(cookieStr)) {
+                      await sleepFn(1500);
+                      cookieStr = await collectCookies();
                     }
-                    const cookieStr = normalizeCookie([...map.entries()].map(([k, v]) => `${k}=${v}`).join("; "));
-                    finished = true;
-                    // 拿到完整登录态即主动关闭窗口（callback 的 finally 会再次幂等关闭）
+                    // 先确保浏览器停在 console.bce.baidu.com（触发控制台种 bce-sessionid / bce-user-info）
+                    let urlsAfter = await getPageUrl();
+                    if (!/https:\/\/console\.bce\.baidu\.com\//.test(urlsAfter) && (!hasSession || !navigatedToConsoleOnce)) {
+                      navigatedToConsoleOnce = true;
+                      try { await cdpPageEvaluator(win.port, `location.replace('https://console.bce.baidu.com/'); true`, { timeoutMs: 5000 }); } catch {}
+                      await sleepFn(3500);
+                      cookieStr = await collectCookies();
+                    }
+                    // 关窗前在浏览器上下文内直接 fetch token/get（浏览器 TLS 指纹 + HttpOnly Cookie 最完整）
+                    let browserTk = await tryBrowserTokenGet(cookieStr);
+                    if (browserTk) cookieStr = await collectCookies().then((c) => c || cookieStr);
+                    // 若浏览器内报登录过期，导航一次控制台首页触发种 Cookie 后重试一轮
+                    if (!browserTk && hasBceSessionId(cookieStr)) {
+                      try { await cdpPageEvaluator(win.port, `location.replace('https://console.bce.baidu.com/'); true`, { timeoutMs: 5000 }); } catch {}
+                      await sleepFn(4000);
+                      cookieStr = await collectCookies();
+                      browserTk = await tryBrowserTokenGet(cookieStr);
+                      if (browserTk) cookieStr = await collectCookies().then((c) => c || cookieStr);
+                    }
                     try { await win.close(); } catch {}
-                    return cookieStr;
+                    return { cookieStr, browserTk };
                   }
-                  await sleep(1500).catch(() => {});
+                  await sleepFn(1500);
                 }
-                throw new Error("等待百度登录超时（5 分钟未检测到 BDUSS）");
+                throw new Error("等待百度登录超时（5 分钟未检测到完整的 BDUSS + bce-sessionid 会话）");
               } catch (e) {
                 try { await win.close(); } catch {}
                 throw e;
@@ -745,17 +920,23 @@ export async function DuMatePlugin(_input, _options) {
             })();
             return {
               url: "",
-              instructions: "已为你打开独立的 Google Chrome 窗口（非默认浏览器）。请在其中登录百度账号，登录成功后窗口会自动关闭。",
+              instructions: "已为你打开独立的 Google Chrome 窗口（官方百度智能云登录入口）。请登录百度账号，窗口会自动回跳控制台建立会话、拿到 token 后自动关闭。",
               method: "auto",
               opened: true,
               async callback() {
                 try {
-                  const cookie = await cookiePromise;
-                  if (!hasBduss(cookie)) throw new Error("未捕获到有效的 BDUSS Cookie，请重新登录");
-                  const tk = await exchangeGatewayToken(cookie, { force: true });
+                  const { cookieStr, browserTk } = await cookiePromise;
+                  if (!hasBduss(cookieStr)) throw new Error("未捕获到有效的 BDUSS Cookie，请重新登录");
+                  let tk = browserTk;
+                  if (!tk || !tk.ok) {
+                    tk = await exchangeGatewayToken(cookieStr, { force: true });
+                  } else {
+                    // 浏览器内拿到的 token 同步写入本地缓存，避免后续立刻用 Cookie 再换票
+                    tokenCache.set(sha256Hex(cookieStr), { token: tk.token, expiresAt: tk.expiresAt });
+                  }
                   if (!tk.ok) throw new Error(tk.message || "Cookie 换取网关 token 失败");
-                  const info = await fetchUserInfo(cookie);
-                  return makeOAuthCredential(cookie, tk, info, "chrome");
+                  const info = await fetchUserInfo(cookieStr);
+                  return makeOAuthCredential(cookieStr, tk, info, "chrome");
                 } finally {
                   if (win && typeof win.close === "function") {
                     try { await win.close(); } catch {}
@@ -770,8 +951,8 @@ export async function DuMatePlugin(_input, _options) {
               key: "entry",
               message: "选择登录入口页面",
               options: [
-                { label: "DuMate 官网（登录后直达搭子，推荐）", value: "dumate" },
-                { label: "百度通行证登录页", value: "passport" },
+                { label: "官方登录入口（login.bce.baidu.com，推荐）", value: "bce" },
+                { label: "百度通行证登录页（需回跳控制台，备用）", value: "passport" },
               ],
             },
           ],
@@ -957,11 +1138,12 @@ export async function DuMatePlugin(_input, _options) {
           const tk = await gatewayTokenForAuth(auth);
           const r = await fetchGatewayModels(tk.token || "");
           return {
+            plan: "DuMate API Key 直连",
             balance: r.status === 200 ? "API Key 可用（积分需 Cookie 查询）" : `API Key 状态异常（HTTP ${r.status || "网络"}）`,
             signIn: r.status === 401 ? "expired" : "kept",
             windows: [
-              { name: "API Key 状态", used: 0, aside: true, display: r.status === 200 ? "网关验证通过" : "网关验证未通过，可能已过期" },
-              { name: "积分查询说明", used: 0, aside: true, display: "纯网关 token 不含网页 Cookie，无法查询积分包与签到；请用 Cookie 登录查看" },
+              { name: "API Key 状态", aside: true, display: r.status === 200 ? "网关验证通过" : "网关验证未通过，可能已过期" },
+              { name: "积分查询说明", aside: true, display: "纯网关 token 不含网页 Cookie，无法查询积分包与签到；请用 Cookie 登录查看" },
             ],
           };
         }
@@ -992,7 +1174,6 @@ export async function DuMatePlugin(_input, _options) {
         if (ci.kind === "ok") {
           windows.push({
             name: "每日签到",
-            used: ci.hasIssued ? 100 : 0,
             aside: true,
             display: ci.hasIssued
               ? `今日已签到 ✓${ci.totalPoints !== undefined ? `（累计 ${ci.totalPoints} 分）` : ""}`
@@ -1001,11 +1182,12 @@ export async function DuMatePlugin(_input, _options) {
         }
         windows.push({
           name: "会员权益",
-          used: 0,
           aside: true,
           display: quota.isSubscribed ? "DuMate 订阅会员已生效" : "非订阅会员（免费额度 + 每日签到积分）",
         });
         return {
+          plan: quota.isSubscribed ? "DuMate 订阅会员" : "DuMate 免费版",
+          signIn: "kept",
           balance: `${quota.remaining} 积分${quota.isSubscribed ? " · 会员" : ""}`,
           windows,
         };
@@ -1018,9 +1200,9 @@ export async function DuMatePlugin(_input, _options) {
         const cookie = cookieFromAuth(auth);
         if (!cookie) {
           if (auth.key || auth.access || auth.metadata?.mode === "apikey") {
-            return { outcome: "ineligible", until: tomorrowIso, message: "当前为纯网关 token / API Key 登录，无网页 Cookie，无法参加每日签到；请改用 Cookie 登录" };
+            return { outcome: "ineligible", signIn: "kept", until: tomorrowIso, message: "当前为纯网关 token / API Key 登录，无网页 Cookie，无法参加每日签到；请改用 Cookie 登录" };
           }
-          return { outcome: "ineligible", until: tomorrowIso, message: "尚未登录百度搭子，请先登录" };
+          return { outcome: "ineligible", signIn: "kept", until: tomorrowIso, message: "尚未登录百度搭子，请先登录" };
         }
 
         // 1. 领前预查状态（幂等预检，已领不发写请求）
@@ -1029,7 +1211,7 @@ export async function DuMatePlugin(_input, _options) {
           return { outcome: "failed", signIn: "expired", until: tomorrowIso, message: `登录失效：${pre.message}` };
         }
         if (pre.kind === "captcha") {
-          return { outcome: "captcha", until: tomorrowIso, message: `${pre.message}，请到网页手动完成一次签到` };
+          return { outcome: "captcha", signIn: "kept", until: tomorrowIso, message: `${pre.message}，请到网页手动完成一次签到` };
         }
         if (pre.kind === "rate") {
           const until = pre.until || retryAfterUntil(null, now);
@@ -1039,7 +1221,7 @@ export async function DuMatePlugin(_input, _options) {
           return { outcome: "failed", signIn: "kept", until: tomorrowIso, message: `${pre.message}（HTTP 403，保留登录态）` };
         }
         if (pre.kind === "version_gate") {
-          return { outcome: "ineligible", until: tomorrowIso, message: "签到接口返回 410105（客户端版本未达门槛），可设置环境变量 DUMATE_VERSION 为最新桌面版版本号后重试" };
+          return { outcome: "ineligible", signIn: "kept", until: tomorrowIso, message: "签到接口返回 410105（客户端版本未达门槛），可设置环境变量 DUMATE_VERSION 为最新桌面版版本号后重试" };
         }
         if (pre.kind !== "ok") {
           return { outcome: "failed", signIn: "kept", until: tomorrowIso, message: `${pre.message || "查询签到状态失败"}，已安排下次重查` };
@@ -1061,7 +1243,7 @@ export async function DuMatePlugin(_input, _options) {
         if (dayRec?.attempted) {
           const re = await queryCheckinInfo(cookie);
           if (re.kind === "ok" && re.hasIssued) {
-            return { outcome: "done", until: tomorrowIso, ...(re.totalPoints !== undefined ? { credit: re.totalPoints } : {}), message: "今日签到已确认到账（本日不再重复提交）" };
+            return { outcome: "done", signIn: "kept", until: tomorrowIso, ...(re.totalPoints !== undefined ? { credit: re.totalPoints } : {}), message: "今日签到已确认到账（本日不再重复提交）" };
           }
           return { outcome: "failed", signIn: "kept", until: tomorrowIso, message: "今日已提交过签到但服务端尚未确认到账，已安排明日再查（不重复写入）" };
         }
@@ -1073,7 +1255,7 @@ export async function DuMatePlugin(_input, _options) {
           // 401 后立刻回查一次：若其实已签则按 done 处理
           const re = await queryCheckinInfo(cookie);
           if (re.kind === "ok" && re.hasIssued) {
-            return { outcome: "done", until: tomorrowIso, ...(re.totalPoints !== undefined ? { credit: re.totalPoints } : {}), message: "今日已签到（领取回执幂等确认）" };
+            return { outcome: "done", signIn: "kept", until: tomorrowIso, ...(re.totalPoints !== undefined ? { credit: re.totalPoints } : {}), message: "今日已签到（领取回执幂等确认）" };
           }
           return { outcome: "failed", signIn: "expired", until: tomorrowIso, message: "领取签到时登录态已失效（401），请重新登录" };
         }
@@ -1081,10 +1263,10 @@ export async function DuMatePlugin(_input, _options) {
           return { outcome: "failed", signIn: "kept", until: retryAfterUntil(claim.headers, now), message: "领取签到触发限流（HTTP 429），按 Retry-After 至少退避 1 小时" };
         }
         if (isCaptchaLike(claim)) {
-          return { outcome: "captcha", until: tomorrowIso, message: "领取签到时遇到滑块/人机验证，请前往 DuMate 客户端或网页完成" };
+          return { outcome: "captcha", signIn: "kept", until: tomorrowIso, message: "领取签到时遇到滑块/人机验证，请前往 DuMate 客户端或网页完成" };
         }
-        if (Number(claim.json?.code) === 410105) {
-          return { outcome: "ineligible", until: tomorrowIso, message: "领取被拒（code 410105）：客户端版本未达活动门槛，请通过 DUMATE_VERSION 指定新版桌面端版本号" };
+        if (Number(claim.json?.code) === 410105 || Number(claim.json?.error?.code) === 410105 || /410105/.test(String(claim.json?.message || claim.json?.error || ""))) {
+          return { outcome: "ineligible", signIn: "kept", until: tomorrowIso, message: "领取被拒（code 410105）：客户端版本未达活动门槛，请通过 DUMATE_VERSION 指定新版桌面端版本号" };
         }
         if (claim.status === 403) {
           return { outcome: "failed", signIn: "kept", until: tomorrowIso, message: "领取接口返回 403（可能被风控或需更新客户端版本号），保留登录态，明日再试" };
@@ -1108,6 +1290,7 @@ export async function DuMatePlugin(_input, _options) {
             : (post.issuedToast || "今日签到状态已确认");
           return {
             outcome: "claimed",
+            signIn: "kept",
             ...(earned !== undefined ? { credit: earned } : {}),
             ...(post.streak ? { streak: post.streak } : {}),
             until: tomorrowIso,
@@ -1175,6 +1358,12 @@ export const _internal = {
   isInternalModel,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || defaultCdpCookieReader; },
-  clearCaches() { tokenInflight.clear(); tokenCache.clear(); csrfCache.clear(); checkinInflight.clear(); },
+  setCdpPageEvaluator(fn) { cdpPageEvaluator = fn || defaultCdpEval; },
+  setTokenCacheForTest(cookie, value) { if (value) tokenCache.set(sha256Hex(cookie), value); else tokenCache.delete(sha256Hex(cookie)); },
+  clientVersion,
+  buildDesktopUserAgent,
+  isExplicitAuthFailure,
+  OFFICIAL_LOGIN_URL,
+  clearCaches() { tokenInflight.clear(); tokenCache.clear(); csrfCache.clear(); checkinInflight.clear(); cachedDesktopVersion = null; },
   checkinInflight,
 };
