@@ -755,8 +755,8 @@ function toModelEntry(row, prev) {
     : row.modalities?.vision ?? row.supports_vision ?? prev?.capabilities?.input?.image ?? true;
   const thinking = row.thinking;
   const switchable = thinking && typeof thinking === "object" ? thinking.mode === "switchable" : Boolean(row.supports_reasoning ?? false);
-  const context = Number(row.context_length || row.context_window || row.max_context_tokens || prev?.limit?.context || 200000);
-  const output = Number(row.max_output_tokens || row.max_completion_tokens || prev?.limit?.output || 65536);
+  const context = Number(row.limit?.input || row.limit?.context || row.context_length || row.context_window || row.max_context_tokens || prev?.limit?.context || 200000);
+  const output = Number(row.limit?.output || row.max_output_tokens || row.max_completion_tokens || prev?.limit?.output || 65536);
   return {
     ...(prev || {}),
     id,
