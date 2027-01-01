@@ -851,6 +851,40 @@ let cdpCookieReader = defaultCdpCookieReader;
 let cdpPageEvaluator = defaultCdpEval;
 
 // 错误响应封装（OpenAI 兼容 JSON 错误体）
+function estTokens(text) {
+  const s = String(text ?? "");
+  let n = 0;
+  for (const ch of s) n += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.25;
+  return Math.max(1, Math.ceil(n));
+}
+
+function contentTextOf(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => {
+      if (typeof p === "string") return p;
+      if (p && typeof p.text === "string") return p.text;
+      return p ? JSON.stringify(p) : "";
+    }).join("\n");
+  }
+  if (content === undefined || content === null) return "";
+  return typeof content === "object" ? JSON.stringify(content) : String(content);
+}
+
+function promptTextOfBody(bodyObj) {
+  if (!bodyObj || typeof bodyObj !== "object") return "";
+  const parts = [];
+  if (Array.isArray(bodyObj.messages)) {
+    for (const m of bodyObj.messages) {
+      if (!m || typeof m !== "object") continue;
+      parts.push(contentTextOf(m.content));
+      if (m.tool_calls) parts.push(JSON.stringify(m.tool_calls));
+    }
+  }
+  if (bodyObj.tools) parts.push(JSON.stringify(bodyObj.tools));
+  return parts.filter(Boolean).join("\n");
+}
+
 function openaiError(status, message, signIn) {
   const headers = { "Content-Type": "application/json" };
   if (signIn) headers["X-Magpie-Sign-In"] = signIn;
@@ -1195,6 +1229,7 @@ export async function DuMatePlugin(_input, _options) {
               }
               headers.set("authorization", `Bearer ${tk}`);
               headers.set("content-type", "application/json");
+              headers.set("user-agent", BROWSER_UA);
               return headers;
             };
 
@@ -1203,12 +1238,151 @@ export async function DuMatePlugin(_input, _options) {
             else if (/\/models$/.test(pathname) && method === "GET") targetPath = MODELS_PATH;
             else return openaiError(404, `DuMate 插件不支持的上游路径：${pathname}`);
 
+            const isChatPost = targetPath === CHAT_PATH;
+            let bodyObj = null;
+            let outgoingBody;
+            if (method !== "GET") {
+              let rawBody = init.body;
+              if (rawBody === undefined && input instanceof Request) {
+                try { rawBody = await input.clone().text(); } catch { rawBody = undefined; }
+              }
+              if (rawBody !== undefined && rawBody !== null) {
+                const rawStr = typeof rawBody === "string"
+                  ? rawBody
+                  : rawBody instanceof ArrayBuffer
+                    ? new TextDecoder().decode(new Uint8Array(rawBody))
+                    : ArrayBuffer.isView(rawBody)
+                      ? new TextDecoder().decode(rawBody)
+                      : (typeof rawBody?.text === "function" ? await rawBody.text() : String(rawBody));
+                outgoingBody = rawStr;
+                if (isChatPost) {
+                  try {
+                    const parsed = JSON.parse(rawStr);
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) bodyObj = parsed;
+                  } catch {}
+                }
+              }
+            }
+            if (isChatPost && bodyObj) {
+              if (bodyObj.stream === true) {
+                bodyObj.stream_options = {
+                  ...(bodyObj.stream_options && typeof bodyObj.stream_options === "object" ? bodyObj.stream_options : {}),
+                  include_usage: true,
+                };
+              }
+              outgoingBody = JSON.stringify(bodyObj);
+            }
+            const estimatedPrompt = Math.max(1, estTokens(promptTextOfBody(bodyObj)));
+            let realPromptSeen = 0;
+            const nonZeroUsage = (u, outputChars = 0) => {
+              const base = u && typeof u === "object" ? u : {};
+              const p = Number(base.prompt_tokens ?? base.input_tokens ?? 0) || 0;
+              if (p > 0) realPromptSeen = p;
+              const c = Number(base.completion_tokens ?? base.output_tokens ?? 0) || 0;
+              const prompt_tokens = p > 0 ? p : (realPromptSeen > 0 ? realPromptSeen : estimatedPrompt);
+              const completion_tokens = c > 0 ? c : Math.max(1, estTokens("x".repeat(outputChars)));
+              return { ...base, prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens };
+            };
+            const ensureStreamUsage = (upstreamBody) => {
+              if (!upstreamBody || typeof upstreamBody.getReader !== "function") return upstreamBody;
+              const reader = upstreamBody.getReader();
+              const dec = new TextDecoder();
+              const enc = new TextEncoder();
+              let rest = "";
+              let lastUsage = null;
+              let lastChunkPrompt = 0;
+              let outputChars = 0;
+              let sawDone = false;
+              const chunkMeta = () => ({ id: `chatcmpl-dumate-${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: String(bodyObj?.model || "dumate") });
+              const usageOnlyFrame = () => `data: ${JSON.stringify({ ...chunkMeta(), choices: [], usage: nonZeroUsage(lastUsage, outputChars) })}\n\n`;
+              const handleEvent = (ev) => {
+                if (sawDone) return "";
+                const dataLines = ev.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart());
+                if (!dataLines.length) return ev ? `${ev}\n\n` : "";
+                const isDone = dataLines.some((d) => d === "[DONE]");
+                const outFrames = [];
+                let suppressOriginal = false;
+                for (const d of dataLines) {
+                  if (d === "[DONE]") continue;
+                  let j = null;
+                  try { j = JSON.parse(d); } catch {}
+                  if (!j || typeof j !== "object") { outFrames.push(`data: ${d}`); continue; }
+                  if (Array.isArray(j.choices)) {
+                    for (const c of j.choices) {
+                      const dc = c?.delta?.content;
+                      const dr = c?.delta?.reasoning_content;
+                      if (typeof dc === "string") outputChars += dc.length;
+                      if (typeof dr === "string") outputChars += dr.length;
+                      const mc = c?.message?.content;
+                      if (typeof mc === "string") outputChars += mc.length;
+                    }
+                  }
+                  const hasFinish = Array.isArray(j.choices) && j.choices.some((c) => c && c.finish_reason);
+                  if ("usage" in j && j.usage !== undefined && j.usage !== null) {
+                    j.usage = nonZeroUsage(j.usage, outputChars);
+                    lastUsage = j.usage;
+                    lastChunkPrompt = j.usage.prompt_tokens;
+                  } else if (hasFinish) {
+                    j.usage = nonZeroUsage(lastUsage, outputChars);
+                    lastUsage = j.usage;
+                    lastChunkPrompt = j.usage.prompt_tokens;
+                  }
+                  outFrames.push(`data: ${JSON.stringify(j)}`);
+                }
+                if (isDone) {
+                  if (lastChunkPrompt <= 0) outFrames.push(`data: ${JSON.stringify({ ...chunkMeta(), choices: [], usage: nonZeroUsage(lastUsage, outputChars) })}`);
+                  outFrames.push("data: [DONE]");
+                  sawDone = true;
+                }
+                return outFrames.length ? outFrames.join("\n\n") + "\n\n" : "";
+              };
+              return new ReadableStream({
+                async pull(controller) {
+                  for (;;) {
+                    const cut = rest.indexOf("\n\n");
+                    if (cut >= 0) {
+                      const ev = rest.slice(0, cut).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+                      rest = rest.slice(cut + 2).replace(/^\r?\n/, "");
+                      const out = handleEvent(ev);
+                      if (out) { controller.enqueue(enc.encode(out)); return; }
+                      continue;
+                    }
+                    const { done, value } = await reader.read();
+                    if (done) {
+                      rest += dec.decode();
+                      if (rest.trim() && !sawDone) { controller.enqueue(enc.encode(handleEvent(rest.replace(/\r\n/g, "\n")))); rest = ""; return; }
+                      if (!sawDone && lastChunkPrompt <= 0) { controller.enqueue(enc.encode(usageOnlyFrame())); lastChunkPrompt = 1; return; }
+                      if (!sawDone) { controller.enqueue(enc.encode("data: [DONE]\n\n")); sawDone = true; return; }
+                      controller.close();
+                      return;
+                    }
+                    rest += dec.decode(value, { stream: true });
+                  }
+                },
+                cancel(reason) { return reader.cancel(reason).catch(() => {}); },
+              });
+            };
+            const ensureJsonUsage = async (res) => {
+              try {
+                const ct = String(res.headers.get("content-type") || "");
+                if (!ct.includes("json") || res.bodyUsed) return res;
+                const text = await res.text();
+                const j = JSON.parse(text);
+                if (!j || typeof j !== "object" || Array.isArray(j)) return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+                j.usage = nonZeroUsage(j.usage, 0);
+                const headers = new Headers(res.headers);
+                headers.delete("content-length");
+                headers.delete("content-encoding");
+                return new Response(JSON.stringify(j), { status: res.status, statusText: res.statusText, headers });
+              } catch { return res; }
+            };
+
             const doFetch = async (tk) => {
               try {
                 return await fetch(`${CHAT_BASE}${targetPath}`, {
                   method,
                   headers: buildHeaders(tk),
-                  body: method === "GET" ? undefined : init.body,
+                  body: method === "GET" ? undefined : outgoingBody,
                   signal: init.signal,
                 });
               } catch (e) {
@@ -1232,6 +1406,16 @@ export async function DuMatePlugin(_input, _options) {
               if (res.headers.get("retry-after")) extraHeaders["Retry-After"] = res.headers.get("retry-after");
               extraHeaders["X-Magpie-Sign-In"] = res.status === 401 ? "expired" : "kept";
               return new Response(res.body, { status: res.status, headers: extraHeaders });
+            }
+            if (isChatPost && res.ok) {
+              if (bodyObj?.stream === true || /text\/event-stream/i.test(String(res.headers.get("content-type") || ""))) {
+                const headers = new Headers(res.headers);
+                headers.set("content-type", "text/event-stream; charset=utf-8");
+                headers.delete("content-length");
+                headers.delete("content-encoding");
+                return new Response(ensureStreamUsage(res.body), { status: res.status, statusText: res.statusText, headers });
+              }
+              return ensureJsonUsage(res);
             }
             return res;
           },
@@ -1286,16 +1470,10 @@ export async function DuMatePlugin(_input, _options) {
         } else {
           checkinText = ci.kind === "expired" ? "登录态失效，暂无法查询签到状态" : "签到状态暂未获取，稍后刷新查看";
         }
-        windows.push({ name: "每日签到", aside: true, display: checkinText });
-        windows.push({
-          name: "会员权益",
-          aside: true,
-          display: quota.isSubscribed ? "DuMate 订阅会员已生效" : "非订阅会员（免费额度 + 每日签到积分）",
-        });
+        windows.push({ name: "今日签到", aside: true, display: checkinText });
         return {
           plan: quota.isSubscribed ? "DuMate 订阅会员" : "DuMate 免费版",
           signIn: "kept",
-          balance: `${quota.remaining} 积分`,
           windows,
         };
       },
@@ -1473,6 +1651,7 @@ export const _internal = {
   buildDesktopUserAgent,
   isExplicitAuthFailure,
   OFFICIAL_LOGIN_URL,
+  estTokens,
   clearCaches() { tokenInflight.clear(); tokenCache.clear(); csrfCache.clear(); checkinInflight.clear(); cachedDesktopVersion = null; },
   checkinInflight,
 };
